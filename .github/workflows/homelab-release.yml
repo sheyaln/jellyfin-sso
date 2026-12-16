@@ -1,0 +1,235 @@
+# DRAFT — not committed anywhere yet. Intended path in the fork:
+#   .github/workflows/homelab-release.yml   on the `homelab` branch of sheyaln/jellyfin-sso
+#
+# Release a patched build from `homelab`:
+#
+#   git checkout homelab
+#   git tag -a homelab-v1.12.26.1 -m "M1 public address required, M2 typed QC code"
+#   git push origin homelab-v1.12.26.1
+#
+# Why `homelab-v*` and not `v*`: upstream's own .github/workflows/release.yml (left
+# untouched in the fork) fires on `v*`. It would fail at its "tag is on main" check, but
+# a distinct prefix keeps the two from ever racing. Version = tag minus `homelab-v`,
+# four-part: upstream version + fork counter in the 4th place (1.12.26.1, 1.12.26.2, …).
+#
+# What it does:
+#   verify  (read-only token): tag is on `homelab`, shape of the version, unit tests,
+#           optional e2e suite (repo variable RUN_E2E=true).
+#   release (write token):     scripts/package.sh exactly as upstream's release does
+#           (deterministic dotnet publish + zip -X of the plugin DLL and its 8 dependency
+#           DLLs), MD5 of the zip, provenance attestation, GitHub release with the zip,
+#           then manifest.json on the `jellyfin-repo` branch gets the new version
+#           (sourceUrl, MD5 checksum, targetAbi, changelog, timestamp).
+#
+# Jellyfin repository URL for the server:
+#   https://raw.githubusercontent.com/sheyaln/jellyfin-sso/jellyfin-repo/manifest.json
+#
+# targetAbi: taken from the Jellyfin.Controller package version in the csproj + ".0",
+# the same rule as upstream's scripts/update-manifest.sh. At cb2b88e that is 12.0.0.0,
+# which Jellyfin 12.0–12.4 accept (a server loads a plugin whose targetAbi is <= its own
+# version). Do not hard-code it.
+#
+# Action pins are the SHAs upstream's release.yml uses at cb2b88e (checkout v7,
+# setup-dotnet v6, attest-build-provenance v4.2.2). Re-check them before enabling.
+
+name: Homelab release
+
+on:
+  push:
+    tags:
+      - 'homelab-v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  # One manifest writer at a time; never cancel a half-published release.
+  group: homelab-release
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    # Everything that runs third-party test packages runs here, with a read-only token.
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      zip: ${{ steps.version.outputs.zip }}
+    steps:
+      - name: Check out the tagged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the tag points at homelab
+        run: |
+          git fetch --no-tags origin homelab
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/homelab \
+            || { echo "tag $GITHUB_REF_NAME is not on homelab"; exit 1; }
+
+      # The tag reaches the shell through the environment, never through ${{ }}.
+      - name: Derive the version from the tag
+        id: version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#homelab-v}"
+          if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "tag must look like homelab-v1.12.26.1 (four numeric parts), got $TAG"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "zip=jellyfin-sso_$version.zip" >> "$GITHUB_OUTPUT"
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          global-json-file: global.json   # SDK 10.0.402, rollForward disabled
+
+      - name: Unit tests
+        env:
+          CI: 'true'   # locked restore (Directory.Build.props)
+        run: dotnet test tests/Jellyfin.Plugin.Sso.Tests -c Release
+
+      # Docker-backed; slow and depends on upstream images being healthy. Off unless the
+      # repository variable RUN_E2E is 'true'. Same filter as upstream's release.
+      - name: E2E tests (optional)
+        if: vars.RUN_E2E == 'true'
+        env:
+          CI: 'true'
+        run: >
+          dotnet test tests/Jellyfin.Plugin.Sso.E2eTests -c Release
+          --filter "Category!=RealIdp&Category!=Screenshots&Category!=Demo&Category!=Manual"
+
+  release:
+    runs-on: ubuntu-24.04   # pinned image: zip/zlib emit the bytes the MD5 is over
+    needs: verify
+    permissions:
+      contents: write        # GitHub release + push to jellyfin-repo
+      id-token: write        # provenance
+      attestations: write
+    steps:
+      - name: Check out the tagged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          global-json-file: global.json
+
+      # Upstream's packaging, unchanged: deterministic publish, SOURCE_DATE_EPOCH from the
+      # commit, zip -X with pinned timestamps, writes dist/<zip> and dist/<zip>.md5.
+      - name: Build the plugin package
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          CI: 'true'
+        run: scripts/package.sh "$VERSION"
+
+      - name: Compute and cross-check the MD5
+        id: md5
+        env:
+          ZIP: ${{ needs.verify.outputs.zip }}
+        run: |
+          sum=$(md5sum "dist/$ZIP" | cut -d' ' -f1)
+          [ "$sum" = "$(cat "dist/$ZIP.md5")" ] || { echo "md5 mismatch"; exit 1; }
+          echo "md5=$sum" >> "$GITHUB_OUTPUT"
+          # The 9 DLLs and nothing else, as in upstream's zip.
+          unzip -l "dist/$ZIP"
+
+      - name: Attest what was built
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/${{ needs.verify.outputs.zip }}
+
+      - name: Release notes
+        id: notes
+        run: |
+          # Our patches = commits on homelab that are not on the fork's main (the upstream
+          # mirror). Merge commits left out.
+          git fetch --no-tags origin main
+          {
+            echo "Patched build of be-nj/jellyfin-sso from the \`homelab\` branch."
+            echo
+            git log --no-merges --format='- %s' origin/main..HEAD
+          } > notes.md
+          cat notes.md
+
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          ZIP: ${{ needs.verify.outputs.zip }}
+          MD5: ${{ steps.md5.outputs.md5 }}
+        run: |
+          printf '\nBuilt from %s. MD5 `%s`.\n' "$GITHUB_SHA" "$MD5" >> notes.md
+          # Idempotent: a rerun after a later step failed must not stop here.
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "dist/$ZIP" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "dist/$ZIP" \
+              --title "$VERSION (homelab)" --notes-file notes.md --verify-tag
+          fi
+
+      - name: Check out the manifest branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: jellyfin-repo
+          path: pub
+          persist-credentials: false
+
+      - name: Add the version to manifest.json on jellyfin-repo
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          ZIP: ${{ needs.verify.outputs.zip }}
+          MD5: ${{ steps.md5.outputs.md5 }}
+          URL: ${{ github.server_url }}/${{ github.repository }}/releases/download/${{ github.ref_name }}/${{ needs.verify.outputs.zip }}
+          KEEP: '5'
+        run: |
+          set -euo pipefail
+          # targetAbi exactly as upstream derives it: Jellyfin.Controller version + ".0"
+          # (12.0.0 -> 12.0.0.0 for Jellyfin 12.x).
+          controller=$(grep -oP '"Jellyfin\.Controller" Version="\K[^"]+' Jellyfin.Plugin.Sso/Jellyfin.Plugin.Sso.csproj)
+          abi="$controller.0"
+          [[ $abi =~ ^12\.[0-9]+\.[0-9]+\.0$ ]] || { echo "unexpected targetAbi $abi"; exit 1; }
+
+          manifest=pub/manifest.json
+          if [ ! -s "$manifest" ]; then
+            # First release: same GUID as upstream so settings and links carry over.
+            jq -n --arg owner "${GITHUB_REPOSITORY_OWNER}" \
+                  --arg img "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/homelab/docs/img/icon.png" '
+              [{guid: "f5538c3a-1bce-4b8c-b8a5-bc1a0fffdf27",
+                name: "SSO Authentication",
+                description: "OIDC single sign-on (patched fork of be-nj/jellyfin-sso).",
+                overview: "Reviewed and patched fork of be-nj/jellyfin-sso, built from the homelab branch.",
+                owner: $owner, category: "Authentication", imageUrl: $img, versions: []}]' > "$manifest"
+          fi
+
+          changelog=$(grep '^- ' notes.md || echo "Homelab build $VERSION")
+          entry=$(jq -n --arg version "$VERSION" --arg changelog "$changelog" \
+                        --arg targetAbi "$abi" --arg sourceUrl "$URL" --arg checksum "$MD5" \
+                        --arg timestamp "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '{version:$version, changelog:$changelog, targetAbi:$targetAbi,
+              sourceUrl:$sourceUrl, checksum:$checksum, timestamp:$timestamp}')
+          jq --argjson e "$entry" --argjson keep "$KEEP" \
+            '.[0].versions = ([$e] + (.[0].versions | map(select(.version != $e.version))))[:$keep]' \
+            "$manifest" > "$manifest.tmp"
+          mv "$manifest.tmp" "$manifest"
+          jq . "$manifest"
+
+          cd pub
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add manifest.json
+          if git diff --cached --quiet; then echo "manifest unchanged"; exit 0; fi
+          git commit -m "Publish $VERSION (targetAbi $abi)"
+          # The checkout keeps no credential; this one push names the token.
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" \
+            push origin HEAD:jellyfin-repo
