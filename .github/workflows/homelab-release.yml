@@ -4,7 +4,7 @@
 # Release a patched build from `homelab`:
 #
 #   git checkout homelab
-#   git tag -a homelab-v1.12.26.1 -m "M1 public address required, M2 typed QC code"
+#   git tag -a homelab-v1.12.26.1 -m "Require a public address; typed Quick Connect code"
 #   git push origin homelab-v1.12.26.1
 #
 # Why `homelab-v*` and not `v*`: upstream's own .github/workflows/release.yml (left
@@ -201,7 +201,7 @@ jobs:
           [[ $abi =~ ^12\.[0-9]+\.[0-9]+\.0$ ]] || { echo "unexpected targetAbi $abi"; exit 1; }
 
           manifest=pub/manifest.json
-          if [ ! -s "$manifest" ]; then
+          if [ ! -s "$manifest" ] || [ "$(jq length "$manifest")" = 0 ]; then
             # First release: same GUID as upstream so settings and links carry over.
             jq -n --arg owner "${GITHUB_REPOSITORY_OWNER}" \
                   --arg img "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/homelab/docs/img/icon.png" '
